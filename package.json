@@ -2,6 +2,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "test": "node --test",
     "build:countries": "node tools/build-countries.mjs",
     "build:object-icons": "node tools/build-object-icons.mjs"
   },

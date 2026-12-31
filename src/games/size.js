@@ -1,4 +1,7 @@
+import { recordLine, saveScore } from "../storage.js";
+
 const ROUNDS = 10;
+const GOAL = 600;
 const units = { mm: 0.001, cm: 0.01, m: 1, km: 1000 };
 const metres = item => item.size * units[item.unit];
 const format = number => new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 }).format(number);
@@ -11,32 +14,49 @@ const formatLength = value => {
 };
 const iconFor = item => item.path
   ? `<svg viewBox="0 0 ${item.width} ${item.height}" aria-hidden="true"><path d="${item.path}"/></svg>`
-  : `<svg viewBox="0 0 ${item.iconSize} ${item.iconSize}" aria-hidden="true"><path ${item.iconSize === 100 ? 'fill-rule="evenodd" ' : ""}d="${item.iconPath}"/></svg>`;
-const axes = {
-  "Con bướm":"sải cánh","Đồng xu":"đường kính","Viên bi":"đường kính",
-  "Nút áo":"đường kính","Quả bóng đá":"đường kính",
-  "Quả trứng gà":"chiều cao","Điện thoại":"chiều cao","Quyển sách":"chiều cao",
-  "Chai nước nhỏ":"chiều cao","Người trưởng thành":"chiều cao","Cửa ra vào":"chiều cao",
-  "Cột đèn đường":"chiều cao","Tháp Eiffel":"chiều cao",
-  "Cốc thủy tinh":"chiều cao","Quả bóng rổ":"đường kính",
-  "Va li":"chiều cao","Ghế gỗ":"chiều cao",
-  "Tủ lạnh":"chiều cao","Cây thông":"chiều cao","Ô gấp":"đường kính"
-};
-const axisFor = item => axes[item.name] || "chiều dài";
-const formatMeters = value => `${new Intl.NumberFormat("vi-VN", { maximumSignificantDigits: 4 }).format(value)} m`;
+  : `<svg aria-hidden="true"><path ${item.evenodd ? 'fill-rule="evenodd" ' : ""}${item.rotate ? `transform="rotate(${item.rotate})" ` : ""}d="${item.iconPath}"/></svg>`;
+const formatPercent = value => new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 1 }).format(value);
+const formatMeters = value => `${formatLength(Number(value.toPrecision(3)))}`;
 
 export function scoreGuess(guess, actual) {
   return Math.round(Math.max(0, 100 * (1 - Math.abs(Math.log10(guess / actual)) / 2)));
 }
 
-export function sceneHeights(referenceMetres, ratio, sceneHeight, zoom = 1) {
-  const pxPerMet = sceneHeight * 0.75 / Math.max(referenceMetres, referenceMetres * ratio) * zoom;
-  return { pxPerMet, referenceHeight: referenceMetres * pxPerMet, targetHeight: referenceMetres * ratio * pxPerMet };
+// Khung hình theo mét khi số đo đã biết nằm theo chiều ngang hoặc chiều cao.
+export function boxFor(measure, size, aspect) {
+  return measure === "width" ? { width: size, height: size / aspect } : { width: size * aspect, height: size };
 }
 
+// Số pixel cho một đơn vị để hình tham chiếu và hình đoán nằm cạnh nhau, không tràn cảnh.
+export const LAYOUT = { left: 28, gap: 44, right: 84, top: 34, ground: 42 };
+export function fitScale(sceneWidth, sceneHeight, reference, targets) {
+  const height = Math.max(reference.height, ...targets.map(box => box.height));
+  const width = reference.width + Math.max(...targets.map(box => box.width));
+  return Math.min((sceneHeight - LAYOUT.top - LAYOUT.ground) / height,
+    (sceneWidth - LAYOUT.left - LAYOUT.gap - LAYOUT.right) / width);
+}
+
+// Chiếu quãng kéo lên đường chéo của hình, nên hình dẹt và hình cao đều kéo mượt như nhau.
 export function ratioFromCornerDrag(ratio, width, height, dx, dy, power = 1) {
-  const scale = Math.max(0, ((width + dx) / width + (height - dy) / height) / 2);
+  const scale = Math.max(0, 1 + (dx * width - dy * height) / (width ** 2 + height ** 2));
   return Math.max(0.001, Math.min(1000, ratio * scale ** power));
+}
+
+// getBBox bỏ qua góc xoay, nên lấy mẫu các điểm trên đường vẽ rồi tự xoay.
+function fitIcon(svg, rotate = 0) {
+  const path = svg.querySelector("path");
+  const angle = rotate * Math.PI / 180;
+  const length = path.getTotalLength();
+  const xs = [], ys = [];
+  for (let i = 0; i <= 400; i++) {
+    const { x, y } = path.getPointAtLength(length * i / 400);
+    xs.push(x * Math.cos(angle) - y * Math.sin(angle));
+    ys.push(x * Math.sin(angle) + y * Math.cos(angle));
+  }
+  const left = Math.min(...xs), top = Math.min(...ys);
+  const width = Math.max(...xs) - left, height = Math.max(...ys) - top;
+  svg.setAttribute("viewBox", `${left} ${top} ${width} ${height}`);
+  return width / height;
 }
 
 export function mount(root) {
@@ -48,6 +68,7 @@ export function mount(root) {
   let pair = null;
   let round = 0;
   let total = 0;
+  let resizeWatcher = null;
   root.innerHTML = `
     <section class="game-head"><p class="eyebrow">TRÒ 02 / TỈ LỆ VẠN VẬT</p><h1>Lớn gấp mấy lần?</h1><p>Ước lượng tỉ lệ qua 10 vòng: vật thể hoặc diện tích quốc gia.</p></section>
     <div class="size-area"><div class="mode-switch"><button type="button" data-mode="objects" class="selected">Vật thể</button><button type="button" data-mode="countries">Địa lý</button></div><div id="sizeStatus" class="message">Đang tải dữ liệu...</div><div id="sizePlay"></div></div>`;
@@ -77,19 +98,18 @@ export function mount(root) {
     const target = items[pair.j];
     const referenceInfo = geography
       ? `<span>Tham chiếu: <strong>${reference.name}</strong> (diện tích)<small>${format(reference.areaKm2)} km²</small></span>`
-      : `<img src="${reference.image}" alt=""><span>Tham chiếu: <strong>${reference.name}</strong> (${axisFor(reference)})<small>${format(reference.size)} ${reference.unit} · <a href="${reference.imageSource}" target="_blank" rel="noopener noreferrer">Nguồn ảnh</a></small></span>`;
+      : `<img src="${reference.image}" alt=""><span>Tham chiếu: <strong>${reference.name}</strong> (${reference.axis})<small>${format(reference.size)} ${reference.unit} · <a href="${reference.imageSource}" target="_blank" rel="noopener noreferrer">Nguồn ảnh</a></small></span>`;
     const targetInfo = geography
       ? `<span><strong>${target.name}</strong> (kéo để chỉnh diện tích)</span>`
-      : `<img src="${target.image}" alt=""><span><strong>${target.name}</strong> (kéo để chỉnh ${axisFor(target)})<small><a href="${target.imageSource}" target="_blank" rel="noopener noreferrer">Nguồn ảnh</a></small></span>`;
+      : `<img src="${target.image}" alt=""><span><strong>${target.name}</strong> (kéo để chỉnh ${target.axis})<small><a href="${target.imageSource}" target="_blank" rel="noopener noreferrer">Nguồn ảnh</a></small></span>`;
     play.innerHTML = `
       <p class="scene-hint">Kéo mũi tên ở góc để chỉnh ${geography ? "diện tích" : "kích thước"}; kéo thân hình đỏ để di chuyển tự do.</p>
       <div id="sizeScene" class="size-scene">
         <div class="scene-grid"></div><div class="scene-ground"></div>
         <div class="zoom-controls"><button id="zoomIn" type="button" aria-label="Phóng to cảnh">+</button><button id="zoomOut" type="button" aria-label="Thu nhỏ cảnh">−</button><button id="autoFit" type="button" title="Tự khớp cảnh" aria-label="Tự khớp cảnh">⤢</button></div>
-        <div id="referenceShape" class="scene-object scene-reference" aria-label="Tham chiếu: ${reference.name}"><div class="silhouette">${iconFor(reference)}</div></div>
+        <div id="referenceShape" class="scene-object scene-reference ${geography ? "" : `by-${reference.measure}`}" aria-label="Tham chiếu: ${reference.name}"><div class="silhouette">${iconFor(reference)}</div></div>
         <div id="targetShape" class="scene-object scene-target" aria-label="Cần đoán: ${target.name}"><div class="silhouette">${iconFor(target)}</div><div id="resizeHandle" class="resize-handle" role="slider" tabindex="0" aria-label="Kéo góc trên phải để đổi tỉ lệ" aria-valuemin="0.001" aria-valuemax="1000" aria-valuenow="1">↗</div></div>
         <div id="answerShape" class="scene-object scene-answer" hidden><div class="silhouette">${iconFor(target)}</div></div>
-        <div id="scoreOverlay" class="score-overlay" hidden><strong>0</strong><span> / 100</span><div id="scoreDetails" hidden></div></div>
         <span id="referenceDot" class="tiny-marker reference-marker" hidden>↗ rất nhỏ</span><span id="targetDot" class="tiny-marker target-marker" hidden>↗ rất nhỏ</span>
         <div id="scaleBar" class="scale-bar"><span></span><b></b></div>
       </div>
@@ -97,36 +117,28 @@ export function mount(root) {
         <div>${referenceInfo}</div>
         <div>${targetInfo}</div>
       </div>
-      <div class="scene-actions"><p id="ratioReadout" class="ratio-readout" aria-live="polite">${geography ? "Diện tích gấp" : "Bạn đoán:"} <strong>1 lần</strong></p><button id="submitSize" class="primary">Chốt đáp án</button></div>`;
+      <div class="scene-actions"><p id="ratioReadout" class="ratio-readout" aria-live="polite">${geography ? "Diện tích gấp" : "Bạn đoán:"} <strong>1 lần</strong></p><div id="scorePanel" class="score-panel" hidden><p><strong>0</strong> / 100</p><div id="scoreDetails"></div></div><button id="submitSize" class="primary">Chốt đáp án</button></div>`;
     const scene = play.querySelector("#sizeScene");
     const referenceShape = play.querySelector("#referenceShape");
     const frame = play.querySelector("#targetShape");
     const answerShape = play.querySelector("#answerShape");
     const handle = play.querySelector("#resizeHandle");
     const readout = play.querySelector("#ratioReadout strong");
-    function fitIcon(shape) {
-      const svg = shape.querySelector("svg");
-      const box = svg.querySelector("path").getBBox();
-      const pad = 0.5;
-      svg.setAttribute("viewBox", `${box.x - pad} ${box.y - pad} ${box.width + pad * 2} ${box.height + pad * 2}`);
-      return (box.width + pad * 2) / (box.height + pad * 2);
-    }
-    const referenceAspect = geography ? reference.width / reference.height : fitIcon(referenceShape);
-    const targetAspect = geography ? target.width / target.height : fitIcon(frame);
-    answerShape.querySelector("svg").setAttribute("viewBox", frame.querySelector("svg").getAttribute("viewBox"));
-    const referenceSize = geography ? reference.height : metres(reference);
-    const targetSize = geography ? target.height : metres(target);
-    const targetScale = ratio => geography ? Math.sqrt(ratio / pair.ratio) : ratio / pair.ratio;
-    const fitCamera = (ratio, includeAnswer = false) => {
-      if (!geography) return sceneHeights(referenceSize, includeAnswer ? Math.max(ratio, pair.ratio) : ratio, scene.clientHeight).pxPerMet;
-      const scales = includeAnswer ? [targetScale(ratio), 1] : [targetScale(ratio)];
-      const height = Math.max(referenceSize, ...scales.map(scale => targetSize * scale));
-      const width = Math.max(referenceSize * referenceAspect, ...scales.map(scale => targetSize * scale * targetAspect));
-      return Math.min(scene.clientHeight * 0.75 / height, scene.clientWidth * 0.42 / width);
+    const referenceAspect = geography ? 0 : fitIcon(referenceShape.querySelector("svg"), reference.rotate);
+    const targetAspect = geography ? 0 : fitIcon(frame.querySelector("svg"), target.rotate);
+    if (!geography) fitIcon(answerShape.querySelector("svg"), target.rotate);
+    const referenceBox = geography ? reference : boxFor(reference.measure, metres(reference), referenceAspect);
+    const answerBox = geography ? target : boxFor(target.measure, metres(target), targetAspect);
+    const guessBox = ratio => {
+      const scale = geography ? Math.sqrt(ratio / pair.ratio) : ratio / pair.ratio;
+      return { width: answerBox.width * scale, height: answerBox.height * scale };
     };
+    const fitCamera = ratio => fitScale(scene.clientWidth, scene.clientHeight, referenceBox,
+      revealed ? [guessBox(ratio), answerBox] : [guessBox(ratio)]);
     const clamp = value => Math.max(-3, Math.min(3, value));
-    let targetX = scene.clientWidth * (scene.clientWidth < 520 ? 0.5 : 0.56);
-    let targetBottom = 42;
+    let moved = null; // Vị trí người chơi tự kéo tới; null thì hình nằm cạnh vật tham chiếu.
+    let targetX = 0;
+    let targetBottom = LAYOUT.ground;
     let cameraPx = null;
     let currentPxPerMet = 0;
     let drag = null;
@@ -136,31 +148,32 @@ export function mount(root) {
       const ratio = 10 ** logRatio;
       const pxPerMet = cameraPx || fitCamera(ratio);
       currentPxPerMet = pxPerMet;
-      const referenceHeight = referenceSize * pxPerMet;
-      const targetHeight = targetSize * targetScale(ratio) * pxPerMet;
-      for (const [height, shape, marker, aspect] of [
-        [referenceHeight, referenceShape, play.querySelector("#referenceDot"), referenceAspect],
-        [targetHeight, frame, play.querySelector("#targetDot"), targetAspect]
-      ]) {
-        const tiny = height < 6;
-        const shownHeight = Math.max(6, height);
-        shape.style.height = `${shownHeight}px`;
-        shape.style.width = `${shownHeight * aspect}px`;
-        shape.classList.toggle("tiny", tiny);
-        marker.hidden = !tiny;
+      const place = (shape, box) => {
+        const longest = Math.max(box.width, box.height) * pxPerMet;
+        const scale = pxPerMet * Math.max(1, 6 / longest);
+        shape.style.width = `${box.width * scale}px`;
+        shape.style.height = `${box.height * scale}px`;
+        return { width: box.width * scale, tiny: longest < 6 };
+      };
+      const shownReference = place(referenceShape, referenceBox);
+      const shownTarget = place(frame, guessBox(ratio));
+      targetX = moved ? moved.x : LAYOUT.left + shownReference.width + LAYOUT.gap;
+      targetBottom = moved ? moved.bottom : LAYOUT.ground;
+      const shapes = [frame];
+      const shownAnswer = revealed ? place(answerShape, answerBox) : null;
+      if (shownAnswer) shapes.push(answerShape);
+      for (const shape of shapes) {
+        shape.style.left = `${targetX}px`;
+        shape.style.bottom = `${targetBottom}px`;
       }
-      frame.style.left = `${targetX}px`;
-      frame.style.bottom = `${targetBottom}px`;
-      if (revealed) {
-        const answerHeight = Math.max(6, targetSize * pxPerMet);
-        answerShape.style.height = `${answerHeight}px`;
-        answerShape.style.width = `${answerHeight * targetAspect}px`;
-        answerShape.style.left = `${targetX}px`;
-        answerShape.style.bottom = `${targetBottom}px`;
-      }
-      play.querySelector("#referenceDot").style.left = `${referenceShape.offsetLeft + referenceShape.offsetWidth / 2}px`;
-      play.querySelector("#targetDot").style.left = `${targetX + frame.offsetWidth / 2}px`;
-      play.querySelector("#targetDot").style.bottom = `${targetBottom + 12}px`;
+      const referenceDot = play.querySelector("#referenceDot");
+      const targetDot = play.querySelector("#targetDot");
+      referenceDot.hidden = !shownReference.tiny;
+      targetDot.hidden = !(shownAnswer || shownTarget).tiny;
+      if (shownAnswer) targetDot.textContent = "↙ đáp án";
+      referenceDot.style.left = `${LAYOUT.left + shownReference.width / 2}px`;
+      targetDot.style.left = `${targetX + (shownAnswer || shownTarget).width / 2}px`;
+      targetDot.style.bottom = `${targetBottom + 26}px`;
       const desiredStep = 65 / pxPerMet;
       const decade = 10 ** Math.floor(Math.log10(desiredStep));
       const steps = [1, 2, 5, 10].map(multiplier => multiplier * decade);
@@ -178,9 +191,8 @@ export function mount(root) {
     play.querySelector("#zoomIn").onclick = () => { cameraPx = currentPxPerMet * 2; updateScene(); };
     play.querySelector("#zoomOut").onclick = () => { cameraPx = currentPxPerMet / 2; updateScene(); };
     play.querySelector("#autoFit").onclick = () => {
-      cameraPx = revealed
-        ? fitCamera(10 ** logRatio, true)
-        : null;
+      cameraPx = null;
+      moved = null;
       updateScene();
     };
     handle.onpointerdown = event => {
@@ -204,6 +216,15 @@ export function mount(root) {
       if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
       drag = null;
       scene.classList.remove("dragging");
+      // Kéo quá mép hoặc quá nhỏ thì tự khớp lại để mũi tên luôn với tới được.
+      const right = targetX + frame.offsetWidth;
+      const top = targetBottom + frame.offsetHeight;
+      if (right > scene.clientWidth - 70 || top > scene.clientHeight - 20
+        || Math.max(frame.offsetWidth, frame.offsetHeight) < 24) {
+        cameraPx = null;
+        moved = null;
+        updateScene();
+      }
     };
     frame.onpointerdown = event => {
       if (locked || event.target === handle) return;
@@ -213,10 +234,11 @@ export function mount(root) {
     };
     frame.onpointermove = event => {
       if (!move || !frame.hasPointerCapture(event.pointerId)) return;
-      targetX = Math.max(0, Math.min(scene.clientWidth - frame.offsetWidth,
-        move.left + event.clientX - move.x));
-      targetBottom = Math.max(0, Math.min(scene.clientHeight - 6,
-        move.bottom + move.y - event.clientY));
+      moved = {
+        x: Math.max(0, Math.min(scene.clientWidth - Math.min(frame.offsetWidth, scene.clientWidth - 30),
+          move.left + event.clientX - move.x)),
+        bottom: Math.max(0, Math.min(scene.clientHeight - 30, move.bottom + move.y - event.clientY))
+      };
       updateScene();
     };
     frame.onpointerup = frame.onpointercancel = event => {
@@ -232,6 +254,17 @@ export function mount(root) {
       updateScene();
     };
     updateScene();
+    // Xoay điện thoại hoặc đổi cỡ cửa sổ thì sắp lại cảnh.
+    let sceneWidth = scene.clientWidth;
+    resizeWatcher?.disconnect();
+    resizeWatcher = new ResizeObserver(() => {
+      if (!scene.clientWidth || scene.clientWidth === sceneWidth) return;
+      sceneWidth = scene.clientWidth;
+      cameraPx = null;
+      moved = null;
+      updateScene();
+    });
+    resizeWatcher.observe(scene);
     const submitButton = play.querySelector("#submitSize");
     submitButton.onclick = () => {
       const guess = 10 ** logRatio;
@@ -242,7 +275,7 @@ export function mount(root) {
       submitButton.textContent = "Vòng tiếp →";
       play.querySelector("#zoomIn").hidden = true;
       play.querySelector("#zoomOut").hidden = true;
-      play.querySelector(".zoom-controls").classList.add("result");
+      play.querySelector(".zoom-controls").classList.add("fit-only");
       const fitButton = play.querySelector("#autoFit");
       fitButton.textContent = "Khớp cả hai";
       fitButton.setAttribute("aria-label", "Khớp cả hai hình");
@@ -251,18 +284,20 @@ export function mount(root) {
       handle.setAttribute("tabindex", "-1");
       revealed = true;
       answerShape.hidden = false;
-      updateScene();
+      frame.style.zIndex = guess < pair.ratio ? 4 : 2; // Hình nhỏ hơn nằm trên để không bị che.
       scene.classList.add("show-result");
-      void scene.offsetWidth;
-      cameraPx = fitCamera(guess, true);
+      cameraPx = null;
+      moved = null;
       updateScene();
-      const score = play.querySelector("#scoreOverlay");
+      status.textContent = `Vòng ${round + 1}/${ROUNDS} · Tổng điểm: ${total}`;
+      play.querySelector("#ratioReadout").hidden = true;
+      const score = play.querySelector("#scorePanel");
       score.hidden = false;
       const details = play.querySelector("#scoreDetails");
       const guessedSize = (geography ? reference.areaKm2 : metres(reference)) * guess;
       const trueSize = geography ? target.areaKm2 : metres(target);
-      const showSize = geography ? value => `${format(value)} km²` : formatMeters;
-      details.innerHTML = `<p>Bạn đoán: ${showSize(guessedSize)}</p><p>Đáp án: ${showSize(trueSize)}</p><p>Lệch ${format(Math.abs(guessedSize - trueSize) / trueSize * 100)}%</p>`;
+      const showSize = geography ? value => `${format(Math.round(value))} km²` : formatMeters;
+      details.innerHTML = `<p>Bạn đoán: ${showSize(guessedSize)}</p><p>Đáp án: ${showSize(trueSize)}</p><p>Lệch ${formatPercent(Math.abs(guessedSize - trueSize) / trueSize * 100)}%</p>`;
       let started;
       function animateScore(now) {
         if (!active || !scene.isConnected) return;
@@ -270,7 +305,7 @@ export function mount(root) {
         const progress = Math.min(1, (now - started) / 1000);
         score.querySelector("strong").textContent = Math.round(points * progress);
         if (progress < 1) requestAnimationFrame(animateScore);
-        else { details.hidden = false; submitButton.disabled = false; }
+        else submitButton.disabled = false;
       }
       requestAnimationFrame(animateScore);
       submitButton.onclick = () => {
@@ -281,8 +316,9 @@ export function mount(root) {
   }
 
   function showSummary() {
+    const record = saveScore(`size-${mode}`, total, GOAL);
     status.textContent = "Hoàn thành 10 vòng";
-    play.innerHTML = `<div class="summary"><p class="eyebrow">KẾT QUẢ</p><h2>${total}/1000 điểm</h2><p>Bạn đã đoán ${mode === "countries" ? "diện tích của 10 cặp quốc gia" : "kích thước của 10 cặp vật"}.</p><button id="sizeAgain" class="primary">Chơi lại</button></div>`;
+    play.innerHTML = `<div class="summary"><p class="eyebrow">KẾT QUẢ</p><h2>${total}/1000 điểm</h2><p>Bạn đã đoán ${mode === "countries" ? "diện tích của 10 cặp quốc gia" : "kích thước của 10 cặp vật"}. Mục tiêu: ${GOAL} điểm.</p><p>${recordLine(record, 1000)}</p><button id="sizeAgain" class="primary">Chơi lại</button></div>`;
     play.querySelector("#sizeAgain").onclick = () => { round = 0; total = 0; used = new Set(); showRound(); };
   }
 
@@ -305,5 +341,5 @@ export function mount(root) {
     showRound();
   })
     .catch(() => { if (active) status.textContent = "Không tải được dữ liệu. Hãy chạy bằng máy chủ tĩnh."; });
-  return () => { active = false; };
+  return () => { active = false; resizeWatcher?.disconnect(); };
 }

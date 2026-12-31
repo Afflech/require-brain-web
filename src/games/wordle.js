@@ -1,3 +1,5 @@
+import { readStats, writeStats } from "../storage.js";
+
 const WORD_LENGTH = 5;
 const MAX_TRIES = 6;
 const rows = ["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"];
@@ -44,7 +46,7 @@ export function mount(root) {
   let current = "";
   let finished = false;
   let hintsUsed = 0;
-  const stats = JSON.parse(localStorage.getItem("wordleStats") || '{"wins":0,"losses":0,"streak":0}');
+  const stats = readStats("wordleStats", ["wins", "losses", "streak"]);
   const keyColors = {};
 
   root.innerHTML = `
@@ -65,7 +67,7 @@ export function mount(root) {
   const again = root.querySelector("#wordAgain");
 
   function showStats() {
-    statsLine.textContent = `Thắng ${stats.wins} · Thua ${stats.losses} · Streak ${stats.streak}`;
+    statsLine.textContent = `Thắng ${stats.wins} · Thua ${stats.losses} · Chuỗi thắng ${stats.streak}`;
   }
 
   function saveResult(won) {
@@ -76,7 +78,7 @@ export function mount(root) {
       stats.losses++;
       stats.streak = 0;
     }
-    localStorage.setItem("wordleStats", JSON.stringify(stats));
+    writeStats("wordleStats", stats);
     showStats();
   }
 
@@ -160,13 +162,19 @@ export function mount(root) {
       again.classList.toggle("hidden", !finished);
     } else if (/^[A-Z]$/.test(key) && current.length < WORD_LENGTH) current += key;
     draw();
+    if (finished) again.focus();
   }
 
   function onKeyDown(event) {
     if (!active || !root.isConnected) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return; // Giữ phím tắt của trình duyệt.
+    // Enter trên một nút đang được chọn phải bấm nút đó, không phải gửi từ.
+    if (event.key === "Enter" && (event.repeat || event.target.closest?.("button, a"))) return;
     const key = event.key.length === 1 ? event.key.toUpperCase() : event.key;
     if (/^[A-Z]$/.test(key) || key === "Enter" || key === "Backspace") {
       event.preventDefault();
+      // Bỏ chọn nút vừa bấm để Enter tiếp theo gửi từ đang gõ.
+      if (key !== "Enter") document.activeElement?.blur();
       handleKey(key);
     }
   }
